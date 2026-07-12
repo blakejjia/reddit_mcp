@@ -5,14 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "reddit-mcp"
 version = "0.1.0"
-description = "MCP server for Reddit — read and write via the official API"
+description = "MCP server for posting Reddit comments via a saved browser session"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.0.0",
-    "praw>=7.7.0",
-    "httpx>=0.27.0",
-    "python-dotenv>=1.0.0",
     "playwright>=1.44.0",
     "playwright-stealth>=2.0.0",
 ]
