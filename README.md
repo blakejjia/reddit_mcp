@@ -1,8 +1,8 @@
 # reddit-mcp
 
-MCP server for **posting comments on Reddit** through a saved browser session (Playwright + stealth). Write-only by design.
+MCP server for **posting comments on Reddit** through a saved browser session (Playwright + stealth), plus a set of **read scripts** that drive the same session against Reddit's public `.json` endpoints.
 
-It deliberately has no read tools. Reading Reddit (listings, search, post threads) works better through Reddit's public `.json` endpoints fetched with your own tooling - an MCP round-trip adds nothing there, and Reddit's API/edge behavior makes authenticated reads brittle. This server does the one thing that genuinely needs a real logged-in browser: submitting a comment that sticks.
+The MCP surface is write-only by design. Reading Reddit (threads, users, listings) does not need an MCP round-trip, and authenticated reads through the API are brittle; it needs a real logged-in browser window, which is exactly what the scripts in `scripts/` open. The server does the one thing that genuinely needs that browser inside an agent loop: submitting a comment that sticks.
 
 ---
 
@@ -63,6 +63,28 @@ claude mcp add --scope user reddit /path/to/reddit_mcp/.venv/bin/reddit-mcp
 | `pw_check_session`  | Check whether the saved browser session is still valid.                      |
 
 Both tools drive a real (headed) Chromium window with the saved session, so they behave like a human commenting - no API keys, no OAuth app.
+
+---
+
+## Reading Reddit (`scripts/`)
+
+Every script opens a headed Chromium window with `session.json` (Reddit blocks headless) and reads the public `.json` endpoints. Run them from the repo root with the venv Python.
+
+| Script | What it does |
+| ------ | ------------ |
+| `scripts/read_thread.py sub:post_id ...` | A post with its top-level comments. |
+| `scripts/read_comment.py <comment permalink> ...` | One comment and its full reply tree, with comment ids for replying. |
+| `scripts/read_user.py <username>` | Account age, karma, bio, newest posts and comments. |
+| `scripts/sub_new.py sub [sub ...] [--max-age-min N --min-score N --max-score N --max-comments N]` | Newest posts across subreddits as JSON lines, optionally filtered to fresh, uncrowded threads. |
+| `scripts/session_check.py <username> [--state-dir DIR]` | End-of-session bookkeeping: a score snapshot of your newest comments and a diff of new replies to them. |
+
+Example:
+
+```bash
+.venv/bin/python scripts/sub_new.py python learnprogramming --max-age-min 90 --max-comments 10
+.venv/bin/python scripts/read_thread.py python:1abc2de
+.venv/bin/python scripts/session_check.py your_username --state-dir ~/reddit-state
+```
 
 ---
 

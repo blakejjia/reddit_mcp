@@ -6,3 +6,4 @@ dist/
 build/
 .env
 session.json
+state/
