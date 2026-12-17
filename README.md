@@ -33,6 +33,25 @@ Use a trusted local client. All callers share the same browser identity and data
 Do not expose the HTTP transport publicly. Set REDDIT_DB to override
 `~/.reddit_mcp/reddit.sqlite3`. Data, including drafts, persists locally in plaintext.
 
+## Codex skills
+
+- [`$reddit-mcp`](.agents/skills/reddit-mcp/SKILL.md) handles searches, thread reading,
+  data cleanup and explicitly authorized publishing.
+- [`$reddit-daily`](.agents/skills/reddit-daily/SKILL.md) reviews recent posts in
+  r/uwaterloo by default. It checks community rules and similar discussions, then
+  suggests up to five English replies with Chinese explanations. It runs on demand
+  and leaves replies as drafts.
+
+Try `$reddit-daily 帮我看看今天 Waterloo 有什么值得回的帖子`.
+
+## Request pacing
+
+Local Reddit MCP instances sharing a temporary directory wait at least three seconds
+between online operations. Offline dataset queries skip this delay. A rate limit or
+access challenge stops the workflow even with `on_error: "continue"`. Check
+`retry_after_seconds` when available. If submission returns `SUBMISSION_UNKNOWN`,
+check the thread before trying again.
+
 ## Tools
 
 - `reddit_help` lists actions and arguments. It accepts an optional action name.

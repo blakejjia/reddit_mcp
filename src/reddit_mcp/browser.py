@@ -3,10 +3,29 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from .bridge import Bridge
+from .bridge import Bridge, RateLimited
 
 ROOT = "https://www.reddit.com"
 WRITES = {"comment", "create_post", "reply"}
+
+
+def comment_ref(item, pid):
+    link = urljoin(ROOT, item.get("permalink") or "")
+    if item.get("permalink"):
+        if thread(link) != pid:
+            raise ValueError("Unexpected comment thread")
+        cid = name(urlsplit(link).path.rstrip("/").split("/")[-1])
+        if cid != pid:
+            return cid, link
+    cid = name((item.get("id") or "").removeprefix("t1_"))
+    return cid, f"{ROOT}/comments/{pid}/_/{cid}/"
+
+
+def partial(exc):
+    meta = dict(complete=False, error=str(exc))
+    if isinstance(exc, RateLimited):
+        meta.update(code="RATE_LIMITED", retry_after_seconds=exc.seconds)
+    return meta
 
 
 def name(value):
@@ -64,7 +83,8 @@ class Browser(Bridge):
         url = path + ".json?" + urlencode(dict(raw_json=1, **params))
         return self.evaluate("""
             const r=await fetch(""" + json.dumps(url) + """);
-            if(!r.ok) return {failure:r.status===429?'RATE_LIMITED':'HTTP '+r.status};
+            if(!r.ok) return {failure:r.status===429?'RATE_LIMITED':'HTTP '+r.status,
+                retry:r.headers.get('Retry-After')};
             if(!r.headers.get('content-type')?.includes('json')) return {failure:'ACCESS_BLOCKED'};
             const data=await r.json();
             const keys=['id','permalink','author','subreddit','body','selftext','title','score',
@@ -72,15 +92,18 @@ class Browser(Bridge):
                 'url','promoted','replies','children','data','kind','after','rules',
                 'description','short_name'];
             if(Array.isArray(data) && r.url.includes("limit=0")) data.splice(1,1,{}); return JSON.parse(JSON.stringify(data,keys));
-        """)
+        """, online=True)
 
     def search_ui(self, a, limit):
         comments = a["action"] == "search_comments"
         feed = a["action"] == "get_feed"
         scope = "/r/" + name(a["subreddit"]) if a.get("subreddit") else ""
-        params = urlencode(dict(q=a.get("query", ""), type="comments" if comments else "posts",
+        query = a.get("query", "")
+        if scope:
+            query = f"subreddit:{a['subreddit']} {query}"
+        params = urlencode(dict(q=query, type="comments" if comments else "posts",
                                 sort=a.get("sort", "relevance"), t=a.get("time", "all")))
-        commands = f"goto {ROOT}{scope}/search/?{params}\nwait 900\n"
+        commands = f"goto {ROOT}/search/?{params}\nwait 900\n"
         selector = "search-sdui-comment-unit" if comments else "search-post-with-content-preview"
         if feed:
             sort = a.get("sort", "hot")
@@ -95,11 +118,16 @@ class Browser(Bridge):
             selector = f"[data-testid={selector}]"
         if a.get("cursor"):
             raise ValueError("UI reads do not support cursor. Use ui=false for JSON pagination.")
-        found = {}
+        found, skipped = {}, 0
         for _ in range(100):
             try:
                 cards = self.evaluate("""
-                const cards=document.querySelectorAll('""" + selector + """');
+                const selector='""" + selector + """';
+                for(let i=0;i<12&&!document.querySelector(selector);i++)
+                    await new Promise(r=>setTimeout(r,250));
+                const cards=document.querySelectorAll(selector);
+                if(!cards.length && /no results|couldn.t find any results/i.test(document.body.innerText))
+                    return {empty:true};
                 return Array.from(cards,e=>{
                     if(e.matches('shreddit-post')){
                         const attr=k=>e.getAttribute(k);
@@ -123,20 +151,32 @@ class Browser(Bridge):
                         score:c?(votes==null?null:Number(votes)):counters[0],comment_count:counters[1]};
                 })
                 """, commands)
+                if cards == {"empty": True} and not found:
+                    return [], dict(source="ui", complete=False)
+                if not isinstance(cards, list):
+                    raise ValueError("Unexpected Reddit card response")
                 before = len(found)
                 for card in cards:
-                    pid = thread(card["post"])
-                    link = card.pop("post")
-                    card.update(subreddit=urlsplit(link).path.split("/")[2], post_id=pid,
-                                content_kind="snippet" if card["body"] else "metadata")
-                    if comments:
-                        if not card.get("url") or thread(card["url"]) != pid:
+                    try:
+                        card = dict(card)
+                        link = card.pop("post")
+                        pid = thread(link)
+                        sub = urlsplit(link).path.split("/")[2]
+                        if scope and sub.casefold() != a["subreddit"].casefold():
                             continue
-                        key = name(urlsplit(card["url"]).path.rstrip("/").split("/")[-1])
-                        card.pop("comment_count", None)
-                    else:
-                        key = pid
-                        card.update(url=link)
+                        card.update(subreddit=sub, post_id=pid,
+                                    content_kind="snippet" if card["body"] else "metadata")
+                        if comments:
+                            if thread(card["url"]) != pid:
+                                raise ValueError("Mismatched post")
+                            key = name(urlsplit(card["url"]).path.rstrip("/").split("/")[-1])
+                            card.pop("comment_count", None)
+                        else:
+                            key = pid
+                            card.update(url=link)
+                    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                        skipped += 1
+                        continue
                     found[key] = dict(card, id=key, type="comment" if comments else "post")
                     if len(found) >= limit:
                         break
@@ -146,10 +186,10 @@ class Browser(Bridge):
             except Exception as exc:
                 if not found:
                     raise
-                return list(found.values()), dict(complete=False, error=str(exc))
+                return list(found.values()), partial(exc)
         if not found:
             raise RuntimeError("No recognizable Reddit cards. Check query, login or page layout.")
-        return list(found.values()), dict(complete=False, source="ui")
+        return list(found.values()), dict(complete=False, source="ui", skipped=skipped)
 
     def listing(self, a, limit):
         op = a["action"]
@@ -184,7 +224,7 @@ class Browser(Bridge):
             except Exception as exc:
                 if not rows:
                     raise
-                return rows, dict(complete=False, cursor=cursor, error=str(exc))
+                return rows, dict(cursor=cursor, **partial(exc))
         return rows, dict(complete=False, cursor=cursor)
 
     def read(self, a):
@@ -242,7 +282,17 @@ class Browser(Bridge):
 
     def publish(self, data):
         op = data["operation"]
-        page = self.evaluate("return {url:location.href,ids:[...document.querySelectorAll('shreddit-comment')].map(e=>e.id)}",
+        inspect = """
+            const alerts=[...document.querySelectorAll('[role=alert],[role=status],faceplate-toast,[slot=error]')]
+                .map(e=>e.innerText||e.textContent||'').join(' ');
+            if(/doing that too much|take a break|try again in|rate limit|looks like you've been doing/i.test(alerts))
+                return {failure:'RATE_LIMITED',retry:alerts};
+            const comments=[...document.querySelectorAll('shreddit-comment')].map(e=>({
+                id:e.getAttribute('thingid')||e.id, permalink:e.getAttribute('permalink'),
+                matches:e.innerText.includes(""" + json.dumps(data["body"]) + """)}));
+            return {url:location.href,comments};
+        """
+        page = self.evaluate(inspect,
                              f"goto {data['url']}\nwait 1200\n")
         if op == "create_post":
             if page["url"].rstrip("/").lower() != data["url"].rstrip("/").lower():
@@ -254,27 +304,36 @@ class Browser(Bridge):
             if thread(page["url"]) != data["post_id"]:
                 raise RuntimeError("Wrong post")
             prefix = ""
-            commands = 'click "faceplate-textarea-input[placeholder*=conversation i]"'
+            commands = 'click "faceplate-textarea-input[placeholder*=conversation i]:visible"'
             if op == "reply":
                 prefix = f"shreddit-comment[thingid=t1_{data['comment_id']}] "
                 commands = f'click "{prefix}button:has-text(Reply)"'
             button = prefix + "button[slot=submit-button]:visible"
         commands += f'\nwait 500\nfill "{prefix}[contenteditable=true]:visible" ' + json.dumps(data["body"], ensure_ascii=False)
-        current = self.evaluate("return {url:location.href}", commands + "\n")
+        current = self.evaluate(inspect, commands + "\n")
         if current["url"] != page["url"]:
             raise RuntimeError("Unexpected navigation")
+        known = set()
+        if op != "create_post":
+            for item in current["comments"]:
+                if item.get("permalink") or item.get("id"):
+                    known.add(comment_ref(item, data["post_id"])[0])
         try:
-            result = self.evaluate("""
-              return {url:location.href,ids:[...document.querySelectorAll('shreddit-comment')]
-                .filter(e=>e.innerText.includes(""" + json.dumps(data["body"]) + """)).map(e=>e.id)}
-            """, f'click "{button}"\nwait 3000\n')
+            result = self.evaluate(inspect, f'click "{button}"\nwait 3000\n')
             if op == "create_post":
                 if not urlsplit(result["url"]).path.lower().startswith("/r/" + data["subreddit"].lower() + "/comments/"):
                     raise RuntimeError("Unexpected destination")
                 return dict(data, id=thread(result["url"]), url=result["url"], status="posted")
-            new = set(result["ids"]) - set(page["ids"]) - {""}
+            if thread(result["url"]) != data["post_id"]:
+                raise RuntimeError("Unexpected destination")
+            new = dict(comment_ref(item, data["post_id"]) for item in result["comments"] if item["matches"])
+            for cid in known:
+                new.pop(cid, None)
             if len(new) == 1:
-                return dict(data, id=new.pop(), status="posted")
+                cid, link = new.popitem()
+                return dict(data, id=cid, permalink=link, status="posted", verified=True)
             raise RuntimeError("Missing new comment")
+        except RateLimited:
+            raise
         except Exception as exc:
             raise RuntimeError("SUBMISSION_UNKNOWN: inspect Reddit before retrying") from exc

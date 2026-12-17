@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from .browser import Browser, WRITES
+from .bridge import RateLimited
 
 HELP = {
     "search_posts": "query, subreddit?, sort?, time?, cursor?, ui? (default true, false for JSON pagination)",
@@ -182,9 +183,16 @@ class Engine:
                                 step.setdefault("inputs", []).append(dict(index=index, **meta))
                             elif meta:
                                 step.update(meta)
+                            if meta.get("error") in ("RATE_LIMITED", "ACCESS_BLOCKED"):
+                                step.update(code=meta["error"], retry_after_seconds=meta.get("retry_after_seconds"))
+                                break
                         except Exception as exc:
                             errors.append(dict(index=index, error=str(exc)[:500]))
-                            if "ACCESS_BLOCKED" in str(exc) or "RATE_LIMITED" in str(exc):
+                            if isinstance(exc, RateLimited):
+                                step.update(code="RATE_LIMITED", retry_after_seconds=exc.seconds)
+                                break
+                            if "ACCESS_BLOCKED" in str(exc):
+                                step.update(code="ACCESS_BLOCKED")
                                 break
                 if errors:
                     step.update(errors=errors, status="partial" if rows else "error", complete=False)
@@ -195,6 +203,8 @@ class Engine:
                         step.update(data=render(rows[:size], fmt), truncated=len(rows)>size)
             except Exception as exc:
                 step.update(status="error", error=str(exc)[:500], complete=False)
+            if step.get("code") in ("RATE_LIMITED", "ACCESS_BLOCKED"):
+                break
             if step["status"] == "error" and a.get("on_error") != "continue":
                 break
         return dict(success=all(s["status"] == "success" for s in steps), steps=steps)
