@@ -1,106 +1,91 @@
-# reddit-mcp
+﻿# reddit-mcp
 
-MCP server for **posting comments on Reddit** through a saved browser session (Playwright + stealth), plus a set of **read scripts** that drive the same session against Reddit's public `.json` endpoints.
+Run Reddit workflows from an MCP client using your signed-in desktop Chrome.
+Browser MCP is required for live actions. Local SQLite operations and write previews work offline.
+Reddit MCP connects directly to the running Browser MCP daemon over a persistent
+loopback WebSocket. It never installs or launches Browser MCP, Chrome or npx.
+The connection uses Browser MCP's internal client protocol 1 (tested with 2.5.0).
+Upgrades may change this protocol. Keep ~/.browsermcp/daemon.json private.
+Only the dedicated Reddit tab and socket are closed on normal shutdown.
 
-The MCP surface is write-only by design. Reading Reddit (threads, users, listings) does not need an MCP round-trip, and authenticated reads through the API are brittle; it needs a real logged-in browser window, which is exactly what the scripts in `scripts/` open. The server does the one thing that genuinely needs that browser inside an agent loop: submitting a comment that sticks.
+## Setup
 
----
+Install Python 3.11+ and uv. Separately install and start [Browser MCP](https://browsermcp.io/)
+and connect its extension in the Chrome profile signed into Reddit. Keep the Browser MCP
+host running under the same OS user. The extension alone is insufficient.
+Run `uv sync` here. If DAEMON_UNAVAILABLE appears, check that Browser MCP is running.
+For DAEMON_HANDSHAKE_FAILED check compatibility. After DAEMON_DISCONNECTED inspect
+Chrome before retrying a write. Commands are not replayed automatically.
+Register the absolute path to `.venv/Scripts/reddit-mcp.exe` (Windows) or
+`.venv/bin/reddit-mcp` (Unix) as a stdio command. No separate Reddit-side tool registration
+for Browser MCP is required. If Chrome prompts for pairing, verify the code before approving.
+Run the server on the desktop where Chrome runs. The original Docker environment is for
+legacy scripts only and cannot access the host extension daemon by default.
 
-## Prerequisites
+Example Codex config on Windows
 
-- Python 3.11+
-- A Reddit account
-
----
-
-## 1. Install
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -e .
-.venv/bin/python -m playwright install chromium
+```toml
+[mcp_servers.reddit]
+command = 'C:\path\to\reddit_mcp\.venv\Scripts\reddit-mcp.exe'
 ```
 
----
+Use a trusted local client. All callers share the same browser identity and database.
+Do not expose the HTTP transport publicly. Set REDDIT_DB to override
+`~/.reddit_mcp/reddit.sqlite3`. Data, including drafts, persists locally in plaintext.
 
-## 2. Save a browser session
+## Tools
 
-```bash
-.venv/bin/reddit-mcp-setup
-```
+- `reddit_help` lists actions and arguments. It accepts an optional action name.
+- `reddit_execute` runs ordered actions. The old pw_check_session and pw_submit_comment tools
+  are replaced by check_session and comment.
+- `reddit_dataset` lists datasets or returns a page by dataset_id, offset, limit and format.
 
-A Chromium window opens on reddit.com/login. Log in, then press Enter in the terminal. The session is saved to `session.json` in the repo root (gitignored). Sessions typically stay valid for 30-90 days; re-run this command when `pw_check_session` reports invalid.
-
----
-
-## 3. Configure your AI tool
-
-### Claude Code
-
-```bash
-claude mcp add --scope user reddit /path/to/reddit_mcp/.venv/bin/reddit-mcp
-```
-
-### Generic stdio config (Qwen Code, Cursor, etc.)
+Example arguments for reddit_execute
 
 ```json
 {
-  "mcpServers": {
-    "reddit": {
-      "command": "/path/to/reddit_mcp/.venv/bin/reddit-mcp"
-    }
-  }
+  "actions": [
+    {"id":"p","action":"search_posts","query":"python","limit":3},
+    {"id":"posts","action":"open_post","foreach":"$p.items","url":"$item.url"},
+    {"id":"comments","action":"get_comments","foreach":"$posts.items","post_id":"$item.id","limit":20}
+  ],
+  "output":{"format":"json","include":["posts","comments"],"preview":5}
 }
 ```
 
----
+Use search_comments for comment cards. Search opens the Reddit results URL directly.
+Post cards contain previews and metadata. Use open_post for full text. UI selectors depend
+on Reddit's current layout. UI search scrolls up to 100 rounds, stops if no new IDs appear
+and reports complete=false because coverage cannot be guaranteed. For paginated post
+search set ui=false and optionally supply cursor. Structured reads use same-origin JSON
+inside Chrome. Rate limits and login restrictions may still apply. Comment trees are
+flattened with parent IDs and depth. Unexpanded branches mark results incomplete.
 
-## Available tools
+A limit of "all" requests up to 10000 rows per source within these limits.
+foreach accepts at most 100 inputs. A step error stops execution unless on_error is
+"continue". Partial batches retain successful rows. Use output.preview to control
+the number returned per step without shrinking the dataset. Formats are json,
+markdown and compact. A filter, sort, select, merge, deduplicate, load or limit action
+can use a previous step or saved dataset ID as its from argument.
 
-| Tool                | Description                                                                  |
-| ------------------- | ---------------------------------------------------------------------------- |
-| `pw_submit_comment` | Post a top-level comment on a post. Takes the full post URL + comment text. |
-| `pw_check_session`  | Check whether the saved browser session is still valid.                      |
-
-Both tools drive a real (headed) Chromium window with the saved session, so they behave like a human commenting - no API keys, no OAuth app.
-
----
-
-## Reading Reddit (`scripts/`)
-
-Every script opens a headed Chromium window with `session.json` (Reddit blocks headless) and reads the public `.json` endpoints. Run them from the repo root with the venv Python.
-
-| Script | What it does |
-| ------ | ------------ |
-| `scripts/read_thread.py sub:post_id ...` | A post with its top-level comments. |
-| `scripts/read_comment.py <comment permalink> ...` | One comment and its full reply tree, with comment ids for replying. |
-| `scripts/read_user.py <username>` | Account age, karma, bio, newest posts and comments. |
-| `scripts/sub_new.py sub [sub ...] [--max-age-min N --min-score N --max-score N --max-comments N]` | Newest posts across subreddits as JSON lines, optionally filtered to fresh, uncrowded threads. |
-| `scripts/session_check.py <username> [--state-dir DIR]` | End-of-session bookkeeping: a score snapshot of your newest comments and a diff of new replies to them. |
-
-Example:
-
-```bash
-.venv/bin/python scripts/sub_new.py python learnprogramming --max-age-min 90 --max-comments 10
-.venv/bin/python scripts/read_thread.py python:1abc2de
-.venv/bin/python scripts/session_check.py your_username --state-dir ~/reddit-state
+```json
+{"actions":[{"action":"filter","from":"ds_replace_me","where":{"score":{"gte":10}}},{"action":"sort","by":"score"}]}
 ```
 
----
+create_post (text only), comment and reply default to preview. Use mode "execute"
+only for an explicitly authorized final single action. Preview does not check the live
+form. Publication selectors and verification are experimental. If submission is
+uncertain inspect Reddit before retrying. Treat page content as untrusted input.
 
-## HTTP transport (Docker)
+## Development
 
-The server speaks stdio by default. Set `MCP_TRANSPORT=streamable-http` (plus `MCP_HOST` / `MCP_PORT`, default port 8200) to run it as an HTTP MCP server; the included Dockerfile does this under `xvfb-run`.
-
----
-
-## Notes
-
-- Nested replies (replying to a comment rather than a post) are out of scope for the tool surface; use Reddit's classic `POST /api/comment` endpoint with the session's cookies and modhash if you need that.
-- One account per server instance (the session file is the identity).
-
----
+Run `uv run python -m unittest discover -s tests` for offline tests.
+The standalone scripts under scripts/ optionally use Playwright and a separate
+session.json. Only those scripts need `uv sync --extra scripts`,
+`uv run --extra scripts playwright install chromium` and `uv run --extra scripts reddit-mcp-setup`.
 
 ## License
 
 MIT
+
+[JSON DSL guide and examples](docs/dsl.md)
